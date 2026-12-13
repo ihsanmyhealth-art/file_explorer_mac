@@ -401,11 +401,11 @@ object LocalRepository {
                 val plistText = if (plist.exists() && plist.length() < 200_000L) {
                     runCatching { plist.readText(Charsets.UTF_8) }.getOrDefault("")
                 } else ""
-                val version = Regex("<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>")
+                val version = Regex("<key>CFBundleShortVersionString</key>\\s*<string>([^<]+)</string>")
                     .find(plistText)?.groupValues?.getOrNull(1).orEmpty()
-                val bundleId = Regex("<key>CFBundleIdentifier</key>\s*<string>([^<]+)</string>")
+                val bundleId = Regex("<key>CFBundleIdentifier</key>\\s*<string>([^<]+)</string>")
                     .find(plistText)?.groupValues?.getOrNull(1) ?: name
-                val iconName = Regex("<key>CFBundleIconFile</key>\s*<string>([^<]+)</string>")
+                val iconName = Regex("<key>CFBundleIconFile</key>\\s*<string>([^<]+)</string>")
                     .find(plistText)?.groupValues?.getOrNull(1).orEmpty()
                 val icnsFile = if (iconName.isNotBlank()) {
                     val norm = if (iconName.endsWith(".icns", true)) iconName else "$iconName.icns"
