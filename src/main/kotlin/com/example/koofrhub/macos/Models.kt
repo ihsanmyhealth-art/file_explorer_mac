@@ -430,6 +430,19 @@ data class BreadcrumbSegment(
     val location: LocationRef
 )
 
+data class BrowserTab(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val location: LocationRef,
+    val backStack: List<LocationRef> = emptyList(),
+    val rawItems: List<FileNode> = emptyList(),
+    val searchActive: Boolean = false,
+    val searchQuery: String = "",
+    val searchScope: SearchScope = SearchScope.FOLDER,
+    val globalSearchResults: List<FileNode> = emptyList(),
+    val typeFilter: FileTypeFilter = FileTypeFilter.ALL,
+    val inspectorNode: FileNode? = null
+)
+
 data class HubConfig(
     val printPortalUrl: String = "",
     val printMode: PrintMode = PrintMode.EMBEDDED,

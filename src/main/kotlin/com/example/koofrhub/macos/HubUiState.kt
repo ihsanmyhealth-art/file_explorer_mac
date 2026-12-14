@@ -3,6 +3,8 @@ package com.example.koofrhub.macos
 data class HubUiState(
     val config: HubConfig,
     val activeTab: DesktopTab,
+    val browserTabs: List<BrowserTab>,
+    val activeBrowserTabId: String,
     val currentLocation: LocationRef,
     val items: List<FileNode>,
     val breadcrumbs: List<BreadcrumbSegment>,
@@ -73,6 +75,12 @@ interface HubActions {
     fun onOpenCategory(category: LibraryCategory)
     fun onOpenAccountRoot(account: CloudAccount)
     fun onNavigate(location: LocationRef)
+    fun onNewBrowserTab(location: LocationRef? = null)
+    fun onSelectBrowserTab(tabId: String)
+    fun onCloseBrowserTab(tabId: String)
+    fun onOpenInNewTab(node: FileNode)
+    fun onNextBrowserTab()
+    fun onPrevBrowserTab()
     fun onGoBack()
     fun onRefresh()
     fun onSearchToggle(active: Boolean)

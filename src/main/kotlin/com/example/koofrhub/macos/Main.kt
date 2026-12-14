@@ -39,6 +39,8 @@ class DesktopHubController {
     private val clientCache = mutableMapOf<String, RemoteStorageClient>()
 
     var activeTab by mutableStateOf(DesktopTab.HOME)
+    val browserTabs = mutableStateListOf<BrowserTab>()
+    var activeBrowserTabId by mutableStateOf("")
     var currentLocation by mutableStateOf(LocationRef(StorageSource.LOCAL, "", "", LocalRepository.stagingDir.absolutePath))
     var rawItems by mutableStateOf<List<FileNode>>(emptyList())
     var searchActive by mutableStateOf(false)
@@ -112,6 +114,12 @@ class DesktopHubController {
         override fun onOpenCategory(category: LibraryCategory) = openCategory(category)
         override fun onOpenAccountRoot(account: CloudAccount) = openAccountRoot(account)
         override fun onNavigate(location: LocationRef) = navigateTo(location, pushHistory = true)
+        override fun onNewBrowserTab(location: LocationRef?) = openNewBrowserTab(location)
+        override fun onSelectBrowserTab(tabId: String) = selectBrowserTab(tabId)
+        override fun onCloseBrowserTab(tabId: String) = closeBrowserTab(tabId)
+        override fun onOpenInNewTab(node: FileNode) = openInNewTab(node)
+        override fun onNextBrowserTab() = cycleBrowserTab(1)
+        override fun onPrevBrowserTab() = cycleBrowserTab(-1)
         override fun onGoBack() = goBack()
         override fun onRefresh() = loadLocation(currentLocation, pushHistory = false)
         override fun onSearchToggle(active: Boolean) {
@@ -377,6 +385,7 @@ class DesktopHubController {
         refreshDirtyEdits()
         storageTotalFree = LocalRepository.storageSpace()
 
+        ensureInitialTab()
         loadLocation(currentLocation, pushHistory = false)
         loadDevicePhotos(triggerGeoAfter = true)
         if (accounts.isNotEmpty()) {
@@ -393,9 +402,27 @@ class DesktopHubController {
         }
     }
 
-    fun buildHubUiState(): HubUiState = HubUiState(
+    fun buildHubUiState(): HubUiState {
+        val tabsSnapshot = browserTabs.map { tab ->
+            if (tab.id == activeBrowserTabId) {
+                tab.copy(
+                    location = currentLocation,
+                    backStack = backStack.toList(),
+                    rawItems = rawItems,
+                    searchActive = searchActive,
+                    searchQuery = searchQuery,
+                    searchScope = searchScope,
+                    globalSearchResults = globalSearchResults,
+                    typeFilter = typeFilter,
+                    inspectorNode = inspectorNode
+                )
+            } else tab
+        }
+        return HubUiState(
         config = config,
         activeTab = activeTab,
+        browserTabs = tabsSnapshot,
+        activeBrowserTabId = activeBrowserTabId,
         currentLocation = currentLocation,
         items = currentFilteredItems(),
         breadcrumbs = buildBreadcrumbs(currentLocation),
@@ -421,7 +448,8 @@ class DesktopHubController {
         dirtyEdits = dirtyEdits.toList(),
         trashEntries = trashEntries.toList(),
         storageTotalFree = storageTotalFree
-    )
+        )
+    }
 
     fun buildPhotoHubUiState(): PhotoHubUiState = PhotoHubUiState(
         devicePhotos = devicePhotos.toList(),
@@ -680,6 +708,19 @@ class DesktopHubController {
         }
 
         backStack.removeAll { it.source == StorageSource.REMOTE && it.accountId == acc.id }
+        val fallbackLocal = LocationRef(StorageSource.LOCAL, "", "", LocalRepository.stagingDir.absolutePath)
+        for (i in browserTabs.indices) {
+            val t = browserTabs[i]
+            val cleanStack = t.backStack.filterNot { it.source == StorageSource.REMOTE && it.accountId == acc.id }
+            val cleanLoc = if (t.location.source == StorageSource.REMOTE && t.location.accountId == acc.id) fallbackLocal else t.location
+            if (cleanLoc != t.location || cleanStack.size != t.backStack.size) {
+                browserTabs[i] = t.copy(
+                    location = cleanLoc,
+                    backStack = cleanStack,
+                    rawItems = if (cleanLoc != t.location) emptyList() else t.rawItems
+                )
+            }
+        }
         if (inspectorNode?.source == StorageSource.REMOTE && inspectorNode?.accountId == acc.id) inspectorNode = null
         if (actionSheetNode?.source == StorageSource.REMOTE && actionSheetNode?.accountId == acc.id) actionSheetNode = null
         if (searchActive && searchScope == SearchScope.CLOUD) {
@@ -850,8 +891,104 @@ class DesktopHubController {
         loadLocation(target, pushHistory = false)
     }
 
+    private fun ensureInitialTab() {
+        if (browserTabs.isEmpty()) {
+            val initial = BrowserTab(location = currentLocation)
+            browserTabs.add(initial)
+            activeBrowserTabId = initial.id
+        }
+    }
+
+    private fun syncCurrentStateToActiveTab() {
+        val idx = browserTabs.indexOfFirst { it.id == activeBrowserTabId }
+        if (idx >= 0) {
+            browserTabs[idx] = browserTabs[idx].copy(
+                location = currentLocation,
+                backStack = backStack.toList(),
+                rawItems = rawItems,
+                searchActive = searchActive,
+                searchQuery = searchQuery,
+                searchScope = searchScope,
+                globalSearchResults = globalSearchResults,
+                typeFilter = typeFilter,
+                inspectorNode = inspectorNode
+            )
+        }
+    }
+
+    private fun applyTabState(tab: BrowserTab) {
+        exitMultiSelect()
+        searchJob?.cancel()
+        isSearchingGlobal = false
+        currentLocation = tab.location
+        backStack.clear()
+        backStack.addAll(tab.backStack)
+        rawItems = tab.rawItems
+        searchActive = tab.searchActive
+        searchQuery = tab.searchQuery
+        searchScope = tab.searchScope
+        globalSearchResults = tab.globalSearchResults
+        typeFilter = tab.typeFilter
+        inspectorNode = tab.inspectorNode
+    }
+
+    private fun openNewBrowserTab(location: LocationRef? = null) {
+        ensureInitialTab()
+        syncCurrentStateToActiveTab()
+        val targetLoc = location ?: currentLocation
+        val newTab = BrowserTab(location = targetLoc)
+        browserTabs.add(newTab)
+        activeBrowserTabId = newTab.id
+        activeTab = DesktopTab.FILES
+        applyTabState(newTab)
+        loadLocation(targetLoc, pushHistory = false)
+    }
+
+    private fun selectBrowserTab(tabId: String) {
+        val target = browserTabs.firstOrNull { it.id == tabId } ?: return
+        if (tabId == activeBrowserTabId) {
+            activeTab = DesktopTab.FILES
+            return
+        }
+        syncCurrentStateToActiveTab()
+        activeBrowserTabId = target.id
+        activeTab = DesktopTab.FILES
+        applyTabState(target)
+        if (target.rawItems.isEmpty()) {
+            loadLocation(target.location, pushHistory = false, clearStatusFirst = false)
+        }
+    }
+
+    private fun closeBrowserTab(tabId: String) {
+        if (browserTabs.size <= 1) return
+        val idx = browserTabs.indexOfFirst { it.id == tabId }
+        if (idx < 0) return
+        val closingActive = tabId == activeBrowserTabId
+        if (!closingActive) syncCurrentStateToActiveTab()
+        browserTabs.removeAt(idx)
+        if (closingActive) {
+            val nextTab = browserTabs[idx.coerceAtMost(browserTabs.lastIndex)]
+            activeBrowserTabId = nextTab.id
+            applyTabState(nextTab)
+        }
+    }
+
+    private fun openInNewTab(node: FileNode) {
+        if (!node.isDir) return
+        openNewBrowserTab(node.targetFolderLocation())
+    }
+
+    private fun cycleBrowserTab(delta: Int) {
+        if (browserTabs.size <= 1) return
+        val idx = browserTabs.indexOfFirst { it.id == activeBrowserTabId }.coerceAtLeast(0)
+        val nextIdx = (idx + delta + browserTabs.size) % browserTabs.size
+        selectBrowserTab(browserTabs[nextIdx].id)
+    }
+
     private fun loadLocation(target: LocationRef, pushHistory: Boolean, clearStatusFirst: Boolean = true) {
+        ensureInitialTab()
         if (pushHistory && target.key != currentLocation.key) backStack.add(currentLocation)
+        val targetTabId = activeBrowserTabId
         scope.launch {
             isBusy = true
             if (clearStatusFirst) clearStatus()
@@ -869,9 +1006,21 @@ class DesktopHubController {
                     }
                 }
             }.onSuccess { list ->
-                currentLocation = target
-                rawItems = list
-                inspectorNode = null
+                if (targetTabId == activeBrowserTabId) {
+                    currentLocation = target
+                    rawItems = list
+                    inspectorNode = null
+                    syncCurrentStateToActiveTab()
+                } else {
+                    val idx = browserTabs.indexOfFirst { it.id == targetTabId }
+                    if (idx >= 0) {
+                        browserTabs[idx] = browserTabs[idx].copy(
+                            location = target,
+                            rawItems = list,
+                            inspectorNode = null
+                        )
+                    }
+                }
                 if (target.source == StorageSource.REMOTE && target.path == "__mounts__") {
                     val acc = accounts.firstOrNull { it.id == target.accountId }
                     if (acc != null) {
@@ -883,9 +1032,10 @@ class DesktopHubController {
             }.onFailure { err ->
                 val accId = if (target.source == StorageSource.REMOTE) target.accountId else null
                 setStatus(err.message ?: "Failed to load folder.", isError = true, accountId = accId)
-                if (target.source == StorageSource.LOCAL) {
+                if (target.source == StorageSource.LOCAL && targetTabId == activeBrowserTabId) {
                     currentLocation = target
                     rawItems = emptyList()
+                    syncCurrentStateToActiveTab()
                 }
             }
             isBusy = false
@@ -1061,7 +1211,11 @@ class DesktopHubController {
         scope.launch {
             isBusy = true
             setStatus("Uploading ${node.name} to ${acc.label}…")
-            runCatching { c.uploadFrom(File(node.path), mount, targetFolder, node.name) }
+            runCatching {
+                c.uploadEntry(File(node.path), mount, targetFolder, node.name) { msg ->
+                    withContext(Dispatchers.Main) { setStatus(msg) }
+                }
+            }
                 .onSuccess { setStatus("Uploaded to ${acc.label}.") }
                 .onFailure { setStatus(it.message ?: "Upload failed.", isError = true, accountId = acc.id) }
             isBusy = false
@@ -1077,13 +1231,17 @@ class DesktopHubController {
                 val res = runCatching {
                     if (n.source == StorageSource.REMOTE) {
                         val c = clientFor(n.accountId) ?: error("No client")
-                        c.downloadTo(n.mountName, n, File(LocalRepository.stagingDir, n.name))
+                        c.downloadEntry(n.mountName, n, File(LocalRepository.stagingDir, n.name)) { msg ->
+                            withContext(Dispatchers.Main) { setStatus(msg) }
+                        }
                     } else {
                         val acc = defaultAcc ?: error("Add a cloud account first.")
                         val c = clientFor(acc.id) ?: error("No client")
                         val mount = if (acc.type == CloudAccountType.KOOFR) rootsByAccount[acc.id]?.firstOrNull()?.mountName ?: "Koofr" else acc.label
                         val target = if (acc.usesItemIds) "root" else acc.rootPath.ifBlank { "/" }
-                        c.uploadFrom(File(n.path), mount, target, n.name)
+                        c.uploadEntry(File(n.path), mount, target, n.name) { msg ->
+                            withContext(Dispatchers.Main) { setStatus(msg) }
+                        }
                     }
                 }
                 if (res.isSuccess) ok++
@@ -1323,12 +1481,16 @@ class DesktopHubController {
             }
             srcLocal && !dstLocal -> {
                 val c = clientFor(dstLoc.accountId) ?: error("Destination account missing.")
-                c.uploadFrom(File(src.path), dstLoc.mountName, dstLoc.path, src.name)
+                c.uploadEntry(File(src.path), dstLoc.mountName, dstLoc.path, src.name) { msg ->
+                    withContext(Dispatchers.Main) { setStatus(msg) }
+                }
                 if (isMove) withContext(Dispatchers.IO) { LocalRepository.deleteRecursively(src.path) }
             }
             !srcLocal && dstLocal -> {
                 val c = clientFor(src.accountId) ?: error("Source account missing.")
-                c.downloadTo(src.mountName, src, File(dstLoc.path, src.name))
+                c.downloadEntry(src.mountName, src, File(dstLoc.path, src.name)) { msg ->
+                    withContext(Dispatchers.Main) { setStatus(msg) }
+                }
                 if (isMove) c.delete(src.mountName, src)
             }
             else -> {
@@ -1337,11 +1499,22 @@ class DesktopHubController {
                 if (isMove && src.accountId == dstLoc.accountId && src.mountName == dstLoc.mountName && !srcClient.account.usesItemIds) {
                     srcClient.renameOrMove(src.mountName, src, dstLoc.path, src.name)
                 } else {
-                    val temp = ActionRouter.shareCacheFile(src.name)
-                    srcClient.downloadTo(src.mountName, src, temp)
-                    dstClient.uploadFrom(temp, dstLoc.mountName, dstLoc.path, src.name)
-                    temp.delete()
-                    if (isMove) srcClient.delete(src.mountName, src)
+                    val temp = if (src.isDir) {
+                        File(ActionRouter.cacheDir, "xfer_${System.currentTimeMillis()}/${src.name}").apply { parentFile?.mkdirs() }
+                    } else {
+                        ActionRouter.shareCacheFile(src.name)
+                    }
+                    try {
+                        srcClient.downloadEntry(src.mountName, src, temp) { msg ->
+                            withContext(Dispatchers.Main) { setStatus(msg) }
+                        }
+                        dstClient.uploadEntry(temp, dstLoc.mountName, dstLoc.path, src.name) { msg ->
+                            withContext(Dispatchers.Main) { setStatus(msg) }
+                        }
+                        if (isMove) srcClient.delete(src.mountName, src)
+                    } finally {
+                        withContext(Dispatchers.IO) { temp.deleteRecursively() }
+                    }
                 }
             }
         }
@@ -1410,7 +1583,9 @@ class DesktopHubController {
                         withContext(Dispatchers.IO) { LocalRepository.copyInto(f, File(target.path)) }
                     } else {
                         val c = clientFor(target.accountId) ?: error("Account missing.")
-                        c.uploadFrom(f, target.mountName, target.path, f.name)
+                        c.uploadEntry(f, target.mountName, target.path, f.name) { msg ->
+                            withContext(Dispatchers.Main) { setStatus(msg) }
+                        }
                     }
                 }
                 if (res.isSuccess) ok++
@@ -1840,6 +2015,13 @@ fun main() = application {
     ) {
         MenuBar {
             Menu("File", mnemonic = 'F') {
+                Item("New Tab", shortcut = KeyShortcut(Key.T, meta = true)) {
+                    controller.actions.onNewBrowserTab()
+                }
+                Item("Close Tab", enabled = controller.browserTabs.size > 1, shortcut = KeyShortcut(Key.W, meta = true)) {
+                    controller.actions.onCloseBrowserTab(controller.activeBrowserTabId)
+                }
+                Separator()
                 Item("New Folder", shortcut = KeyShortcut(Key.N, meta = true)) {
                     controller.actions.onRequestNewFolder(true)
                 }
@@ -1867,6 +2049,13 @@ fun main() = application {
                 }
                 Item("Toggle Light / Dark Theme") {
                     controller.actions.onToggleLightDark()
+                }
+                Separator()
+                Item("Next Tab", enabled = controller.browserTabs.size > 1, shortcut = KeyShortcut(Key.RightBracket, meta = true, shift = true)) {
+                    controller.actions.onNextBrowserTab()
+                }
+                Item("Previous Tab", enabled = controller.browserTabs.size > 1, shortcut = KeyShortcut(Key.LeftBracket, meta = true, shift = true)) {
+                    controller.actions.onPrevBrowserTab()
                 }
             }
             Menu("Go", mnemonic = 'G') {

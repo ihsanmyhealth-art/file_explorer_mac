@@ -446,6 +446,14 @@ fun DesktopHubScreen(
                     }
 
                     DesktopTab.FILES -> {
+                        FinderTabStrip(
+                            tabs = state.browserTabs,
+                            activeTabId = state.activeBrowserTabId,
+                            accounts = accounts,
+                            onSelectTab = actions::onSelectBrowserTab,
+                            onCloseTab = actions::onCloseBrowserTab,
+                            onNewTab = { actions.onNewBrowserTab() }
+                        )
                         if (searchActive) {
                             Surface(color = palette.toolbarBg, modifier = Modifier.fillMaxWidth()) {
                                 Row(
@@ -603,6 +611,7 @@ fun DesktopHubScreen(
                                 hasHostedPrint = config.printPortalUrl.isNotBlank(),
                                 useRecycleBin = config.useRecycleBin,
                                 onOpen = { if (inspectorNode != null) actions.onItemTap(inspectorNode) },
+                                onOpenInNewTab = { if (inspectorNode != null) actions.onOpenInNewTab(inspectorNode) },
                                 onOpenWithChooser = { if (inspectorNode != null) actions.onOpenWithChooser(inspectorNode) },
                                 onOpenMicrosoftWeb = { if (inspectorNode != null) actions.onOpenWithMicrosoftWeb(inspectorNode) },
                                 onOpenGeminiWeb = { if (inspectorNode != null) actions.onOpenWithGeminiWeb(inspectorNode) },
@@ -735,6 +744,7 @@ private fun DesktopHubDialogs(
                     useRecycleBin = config.useRecycleBin,
                     onClose = actions::onDismissActionSheet,
                     onOpen = { actions.onDismissActionSheet(); actions.onItemTap(node) },
+                    onOpenInNewTab = { actions.onDismissActionSheet(); actions.onOpenInNewTab(node) },
                     onOpenWithChooser = { actions.onDismissActionSheet(); actions.onOpenWithChooser(node) },
                     onOpenMicrosoftWeb = { actions.onDismissActionSheet(); actions.onOpenWithMicrosoftWeb(node) },
                     onOpenGeminiWeb = { actions.onDismissActionSheet(); actions.onOpenWithGeminiWeb(node) },
@@ -1301,6 +1311,100 @@ private fun UtilTile(label: String, icon: ImageVector, tint: Color, modifier: Mo
     }
 }
 
+@Composable
+private fun FinderTabStrip(
+    tabs: List<BrowserTab>,
+    activeTabId: String,
+    accounts: List<CloudAccount>,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onNewTab: () -> Unit
+) {
+    val palette = LocalFinderPalette.current
+    if (tabs.isEmpty()) return
+    Column(modifier = Modifier.fillMaxWidth().background(palette.sidebarBg)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                tabs.forEach { tab ->
+                    val isSelected = tab.id == activeTabId
+                    val tabLabel = tab.location.displayTitle(LocalRepository.downloadsDir.absolutePath, accounts)
+                    val isRemote = tab.location.source == StorageSource.REMOTE
+                    Row(
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (isSelected) palette.canvasBg else Color.Transparent)
+                            .border(
+                                width = if (isSelected) 1.dp else 0.dp,
+                                color = if (isSelected) palette.divider else Color.Transparent,
+                                shape = RoundedCornerShape(7.dp)
+                            )
+                            .clickable { onSelectTab(tab.id) }
+                            .padding(start = 10.dp, end = if (tabs.size > 1) 4.dp else 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isRemote) Icons.Rounded.Cloud else Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = if (isSelected) palette.accentBlue else palette.textSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = tabLabel,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) palette.textPrimary else palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 170.dp)
+                        )
+                        if (tabs.size > 1) {
+                            Spacer(Modifier.width(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onCloseTab(tab.id) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Close Tab",
+                                    tint = palette.textSecondary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.width(4.dp))
+            IconButton(onClick = onNewTab, modifier = Modifier.size(26.dp)) {
+                Icon(
+                    Icons.Rounded.Add,
+                    contentDescription = "New Tab",
+                    tint = palette.textPrimary,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+        }
+        HorizontalDivider(color = palette.divider, thickness = 0.8.dp)
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FilesBrowserStrip(
@@ -1644,6 +1748,7 @@ private fun FinderInspectorPane(
     hasHostedPrint: Boolean,
     useRecycleBin: Boolean,
     onOpen: () -> Unit,
+    onOpenInNewTab: () -> Unit,
     onOpenWithChooser: () -> Unit,
     onOpenMicrosoftWeb: () -> Unit,
     onOpenGeminiWeb: () -> Unit,
@@ -1714,6 +1819,9 @@ private fun FinderInspectorPane(
             Text(if (node.isDir) "Open Folder" else "Open", fontSize = 12.5.sp)
         }
         Spacer(Modifier.height(6.dp))
+        if (node.isDir) {
+            InspectorBtn("Open in New Tab", Icons.Rounded.OpenInNew, onOpenInNewTab)
+        }
         if (!node.isDir) {
             InspectorBtn("Open With…", Icons.Rounded.OpenInNew, onOpenWithChooser)
             if (node.isOfficeDoc) InspectorBtn("Web App", Icons.Rounded.Public, onOpenMicrosoftWeb)
@@ -1830,6 +1938,7 @@ private fun NodeActionDialogContent(
     useRecycleBin: Boolean,
     onClose: () -> Unit,
     onOpen: () -> Unit,
+    onOpenInNewTab: () -> Unit,
     onOpenWithChooser: () -> Unit,
     onOpenMicrosoftWeb: () -> Unit,
     onOpenGeminiWeb: () -> Unit,
@@ -1874,6 +1983,9 @@ private fun NodeActionDialogContent(
         }
         HorizontalDivider(color = palette.divider)
         SheetRow(Icons.Rounded.FolderOpen, if (node.isDir) "Open Folder" else "Open", palette.accentBlue, onOpen)
+        if (node.isDir) {
+            SheetRow(Icons.Rounded.OpenInNew, "Open in New Tab", palette.accentBlue, onOpenInNewTab)
+        }
         if (!node.isDir) {
             SheetRow(Icons.Rounded.OpenInNew, "Open With… (Choose App)", palette.textPrimary, onOpenWithChooser)
             if (node.isOfficeDoc) {
@@ -1903,6 +2015,7 @@ private fun NodeActionDialogContent(
             }
             SheetRow(Icons.Rounded.Share, "Reveal in Finder", palette.textPrimary, onReveal)
         } else if (node.source != StorageSource.REMOTE) {
+            SheetRow(Icons.Rounded.Upload, "Upload Folder to Default Cloud", palette.accentBlue, onUploadToCloud)
             SheetRow(Icons.Rounded.Share, "Reveal in Finder", palette.textPrimary, onReveal)
             SheetRow(Icons.Rounded.FolderZip, "Compress Folder to ZIP", Color(0xFF5D4037), onCompress)
         }

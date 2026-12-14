@@ -45,7 +45,50 @@ interface RemoteStorageClient {
     suspend fun list(mountName: String, folderPathOrId: String): List<FileNode>
     suspend fun downloadTo(mountName: String, node: FileNode, destFile: File): File
     suspend fun uploadFrom(localFile: File, mountName: String, targetFolderPathOrId: String, fileName: String): String
-    suspend fun createFolder(mountName: String, parentPathOrId: String, name: String)
+    suspend fun createFolder(mountName: String, parentPathOrId: String, name: String, ignoreExisting: Boolean = false): String
+
+    suspend fun uploadEntry(
+        localEntry: File,
+        mountName: String,
+        targetFolderPathOrId: String,
+        targetName: String = localEntry.name,
+        onProgress: (suspend (String) -> Unit)? = null
+    ): String {
+        if (!localEntry.exists()) error("Local path does not exist: ${localEntry.absolutePath}")
+        if (!localEntry.isDirectory) {
+            onProgress?.invoke("Uploading $targetName…")
+            return uploadFrom(localEntry, mountName, targetFolderPathOrId, targetName)
+        }
+        onProgress?.invoke("Creating folder $targetName…")
+        val remoteFolderRef = createFolder(mountName, targetFolderPathOrId, targetName, ignoreExisting = true)
+        val children = withContext(Dispatchers.IO) {
+            localEntry.listFiles()?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
+        }
+        for (child in children) {
+            uploadEntry(child, mountName, remoteFolderRef, child.name, onProgress)
+        }
+        return remoteFolderRef
+    }
+
+    suspend fun downloadEntry(
+        mountName: String,
+        node: FileNode,
+        destEntry: File,
+        onProgress: (suspend (String) -> Unit)? = null
+    ): File {
+        if (!node.isDir) {
+            onProgress?.invoke("Downloading ${node.name}…")
+            return downloadTo(mountName, node, destEntry)
+        }
+        onProgress?.invoke("Downloading folder ${node.name}…")
+        withContext(Dispatchers.IO) { destEntry.mkdirs() }
+        val folderKey = if (node.remoteId.isNotBlank()) node.remoteId else node.path
+        val children = list(mountName, folderKey)
+        for (child in children) {
+            downloadEntry(mountName, child, File(destEntry, child.name), onProgress)
+        }
+        return destEntry
+    }
     suspend fun renameOrMove(mountName: String, node: FileNode, newParentPathOrId: String, newName: String)
     suspend fun delete(mountName: String, node: FileNode)
     suspend fun headETag(mountName: String, node: FileNode): String = ""
@@ -429,7 +472,7 @@ class KoofrClient(override val account: CloudAccount) : RemoteStorageClient {
         }
     }
 
-    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String) = withContext(Dispatchers.IO) {
+    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String, ignoreExisting: Boolean): String = withContext(Dispatchers.IO) {
         val base = parentPathOrId.trimEnd('/')
         val rel = "$base/$name/".replace("//", "/")
         val url = "$davRoot/${encodeDavSegments("/$mountName$rel")}"
@@ -439,8 +482,11 @@ class KoofrClient(override val account: CloudAccount) : RemoteStorageClient {
             .method("MKCOL", ByteArray(0).toRequestBody(null))
             .build()
         sharedHttpClient.newCall(req).execute().use { res ->
-            checkDavStatus(res.code, "MKCOL $rel")
+            if (!(ignoreExisting && res.code == 405)) {
+                checkDavStatus(res.code, "MKCOL $rel")
+            }
         }
+        rel
     }
 
     override suspend fun renameOrMove(mountName: String, node: FileNode, newParentPathOrId: String, newName: String) = withContext(Dispatchers.IO) {
@@ -611,14 +657,17 @@ class GenericWebDavClient(override val account: CloudAccount) : RemoteStorageCli
         }
     }
 
-    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String) = withContext(Dispatchers.IO) {
+    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String, ignoreExisting: Boolean): String = withContext(Dispatchers.IO) {
         val base = parentPathOrId.trimEnd('/')
         val rel = "$base/$name/".replace("//", "/")
         val b = Request.Builder().url(buildUrl(rel)).method("MKCOL", ByteArray(0).toRequestBody(null))
         if (basicAuth != null) b.header("Authorization", basicAuth)
         sharedHttpClient.newCall(b.build()).execute().use { res ->
-            if (res.code !in 200..299) error("WebDAV MKCOL HTTP ${res.code}")
+            if (res.code !in 200..299 && !(ignoreExisting && res.code == 405)) {
+                error("WebDAV MKCOL HTTP ${res.code}")
+            }
         }
+        rel
     }
 
     override suspend fun renameOrMove(mountName: String, node: FileNode, newParentPathOrId: String, newName: String) = withContext(Dispatchers.IO) {
@@ -870,23 +919,25 @@ class GoogleDriveClient(
         }
     }
 
-    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String) {
+    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String, ignoreExisting: Boolean): String {
         val parentId = parentPathOrId.ifBlank { "root" }.let { if (it == "/") "root" else it }
         val meta = JSONObject()
             .put("name", name)
             .put("mimeType", "application/vnd.google-apps.folder")
             .put("parents", JSONArray().put(parentId))
             .toString()
-        executeWithAuth(
+        return executeWithAuth(
             opName = "createFolder",
             buildReq = { token ->
                 Request.Builder()
-                    .url("$apiBase/files")
+                    .url("$apiBase/files?fields=id")
                     .header("Authorization", "Bearer $token")
                     .post(meta.toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
             }
-        ) { _, _ -> }
+        ) { _, body ->
+            JSONObject(body).optString("id").ifBlank { error("Google Drive did not return created folder ID.") }
+        }
     }
 
     override suspend fun renameOrMove(mountName: String, node: FileNode, newParentPathOrId: String, newName: String) {
@@ -1198,7 +1249,7 @@ class OneDriveClient(
         }
     }
 
-    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String) {
+    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String, ignoreExisting: Boolean): String {
         val url = if (parentPathOrId.isBlank() || parentPathOrId == "/" || parentPathOrId == "root") {
             "$graphBase/root/children"
         } else "$graphBase/items/$parentPathOrId/children"
@@ -1207,7 +1258,7 @@ class OneDriveClient(
             .put("folder", JSONObject())
             .put("@microsoft.graph.conflictBehavior", "rename")
             .toString()
-        executeWithAuth(
+        return executeWithAuth(
             opName = "createFolder",
             buildReq = { token ->
                 Request.Builder()
@@ -1216,7 +1267,9 @@ class OneDriveClient(
                     .post(bodyJson.toRequestBody("application/json".toMediaType()))
                     .build()
             }
-        ) { _, _ -> }
+        ) { _, body ->
+            JSONObject(body).optString("id").ifBlank { error("OneDrive did not return created folder ID.") }
+        }
     }
 
     override suspend fun renameOrMove(mountName: String, node: FileNode, newParentPathOrId: String, newName: String) {
@@ -1373,11 +1426,15 @@ class FtpClientAdapter(override val account: CloudAccount, private val useTls: B
         ""
     }
 
-    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String) = withContext(Dispatchers.IO) {
+    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String, ignoreExisting: Boolean): String = withContext(Dispatchers.IO) {
         val rel = "${parentPathOrId.trimEnd('/')}/$name".replace("//", "/")
         withClient { ftp ->
-            if (!ftp.makeDirectory(rel)) error("FTP mkdir failed: ${ftp.replyString}")
+            if (!ftp.makeDirectory(rel)) {
+                val existsAsDir = ignoreExisting && ftp.changeWorkingDirectory(rel)
+                if (!existsAsDir) error("FTP mkdir failed: ${ftp.replyString}")
+            }
         }
+        rel
     }
 
     override suspend fun renameOrMove(mountName: String, node: FileNode, newParentPathOrId: String, newName: String) = withContext(Dispatchers.IO) {
@@ -1463,9 +1520,17 @@ class SftpClientAdapter(override val account: CloudAccount) : RemoteStorageClien
         ""
     }
 
-    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String) = withContext(Dispatchers.IO) {
+    override suspend fun createFolder(mountName: String, parentPathOrId: String, name: String, ignoreExisting: Boolean): String = withContext(Dispatchers.IO) {
         val rel = "${parentPathOrId.trimEnd('/')}/$name".replace("//", "/")
-        withSftp { sftp -> sftp.mkdir(rel) }
+        withSftp { sftp ->
+            try {
+                sftp.mkdir(rel)
+            } catch (e: Exception) {
+                val existsAsDir = ignoreExisting && runCatching { sftp.stat(rel).isDir }.getOrDefault(false)
+                if (!existsAsDir) throw e
+            }
+        }
+        rel
     }
 
     override suspend fun renameOrMove(mountName: String, node: FileNode, newParentPathOrId: String, newName: String) = withContext(Dispatchers.IO) {
